@@ -1,0 +1,32 @@
+{
+  "name": "mnist-bootstrap-dev",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+  "mounts": [
+    "source=uv-cache,target=/root/.cache/uv,type=volume",
+    "source=mnist-bootstrap-venv,target=/venv,type=volume"
+  ],
+  "postCreateCommand": "uv sync --group dev",
+  "containerEnv": {
+    "MPLBACKEND": "Agg",
+    "UV_LINK_MODE": "copy",
+    "UV_PROJECT_ENVIRONMENT": "/venv"
+  },
+  "forwardPorts": [2718],
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "python.defaultInterpreterPath": "/venv/bin/python"
+      },
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "ms-toolsai.jupyter",
+        "marimo-team.vscode-marimo"
+      ]
+    }
+  }
+}

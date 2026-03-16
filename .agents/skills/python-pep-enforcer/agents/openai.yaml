@@ -1,0 +1,4 @@
+interface:
+  display_name: "Python PEP Enforcer"
+  short_description: "Enforce PEP-style Python coding rules"
+  default_prompt: "Use $python-pep-enforcer to enforce PEP-compliant Python code style and structure."
