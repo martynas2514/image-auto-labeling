@@ -68,6 +68,9 @@ def run_iterative_bootstrap(
     max_iterations: int = DEFAULT_MAX_ITERATIONS,
     pseudo_mask_threshold: float = DEFAULT_PSEUDO_MASK_THRESHOLD,
     correction_high_confidence_threshold: float = DEFAULT_CORRECTION_HIGH_CONFIDENCE_THRESHOLD,
+    knn_k: int = 10,
+    knn_min_vote_ratio: float = 0.7,
+    use_knn_agreement: bool = True,
     finetune_max_epochs: int = DEFAULT_FINETUNE_MAX_EPOCHS,
     finetune_early_stop_patience: int = DEFAULT_FINETUNE_EARLY_STOP_PATIENCE,
     finetune_early_stop_min_delta: float = DEFAULT_FINETUNE_EARLY_STOP_MIN_DELTA,
@@ -88,6 +91,10 @@ def run_iterative_bootstrap(
             sample to participate in the next fine-tuning round.
         correction_high_confidence_threshold: Minimum classifier confidence used
             when deciding whether to relabel a sample.
+        knn_k: Number of seed neighbors used by the correction kNN classifier.
+        knn_min_vote_ratio: Minimum kNN vote ratio required to trust a relabel.
+        use_knn_agreement: Whether to require kNN confirmation before applying
+            classifier-proposed relabels.
         finetune_max_epochs: Maximum epochs per fine-tuning round.
         finetune_early_stop_patience: Early-stopping patience per round.
         finetune_early_stop_min_delta: Minimum validation-loss improvement
@@ -109,6 +116,8 @@ def run_iterative_bootstrap(
         max_iterations=max_iterations,
         pseudo_mask_threshold=pseudo_mask_threshold,
         correction_high_confidence_threshold=correction_high_confidence_threshold,
+        knn_k=knn_k,
+        knn_min_vote_ratio=knn_min_vote_ratio,
         finetune_max_epochs=finetune_max_epochs,
         finetune_early_stop_patience=finetune_early_stop_patience,
         finetune_early_stop_min_delta=finetune_early_stop_min_delta,
@@ -146,6 +155,9 @@ def run_iterative_bootstrap(
             device=device,
             trainable_pseudo_mask=trainable_pseudo_mask,
             correction_high_confidence_threshold=correction_high_confidence_threshold,
+            knn_k=knn_k,
+            knn_min_vote_ratio=knn_min_vote_ratio,
+            use_knn_agreement=use_knn_agreement,
             finetune_max_epochs=finetune_max_epochs,
             finetune_early_stop_patience=finetune_early_stop_patience,
             finetune_early_stop_min_delta=finetune_early_stop_min_delta,
@@ -207,6 +219,8 @@ def _validate_bootstrap_inputs(
     max_iterations: int,
     pseudo_mask_threshold: float,
     correction_high_confidence_threshold: float,
+    knn_k: int,
+    knn_min_vote_ratio: float,
     finetune_max_epochs: int,
     finetune_early_stop_patience: int,
     finetune_early_stop_min_delta: float,
@@ -239,6 +253,10 @@ def _validate_bootstrap_inputs(
         raise ValueError("pseudo_mask_threshold must be in [0, 1]")
     if not 0.0 <= correction_high_confidence_threshold <= 1.0:
         raise ValueError("correction_high_confidence_threshold must be in [0, 1]")
+    if knn_k < 1:
+        raise ValueError("knn_k must be >= 1")
+    if not 0.0 <= knn_min_vote_ratio <= 1.0:
+        raise ValueError("knn_min_vote_ratio must be in [0, 1]")
     if finetune_max_epochs < 1:
         raise ValueError("finetune_max_epochs must be >= 1")
     if finetune_early_stop_patience < 1:
@@ -285,6 +303,9 @@ def _run_bootstrap_iteration(
     device: torch.device,
     trainable_pseudo_mask: np.ndarray,
     correction_high_confidence_threshold: float,
+    knn_k: int,
+    knn_min_vote_ratio: float,
+    use_knn_agreement: bool,
     finetune_max_epochs: int,
     finetune_early_stop_patience: int,
     finetune_early_stop_min_delta: float,
@@ -303,6 +324,9 @@ def _run_bootstrap_iteration(
             in this fine-tuning round.
         correction_high_confidence_threshold: Confidence threshold passed to
             pseudo-label correction.
+        knn_k: Number of seed neighbors used by the correction kNN classifier.
+        knn_min_vote_ratio: Minimum kNN vote ratio required to trust a relabel.
+        use_knn_agreement: Whether to require kNN confirmation before relabeling.
         finetune_max_epochs: Maximum epochs for this fine-tuning round.
         finetune_early_stop_patience: Early-stopping patience for this round.
         finetune_early_stop_min_delta: Minimum validation-loss improvement
@@ -360,6 +384,9 @@ def _run_bootstrap_iteration(
         seed_labels=seed_labels,
         classifier_logits=target_logits,
         high_confidence_threshold=correction_high_confidence_threshold,
+        knn_k=knn_k,
+        min_vote_ratio=knn_min_vote_ratio,
+        use_knn_agreement=use_knn_agreement,
     )
 
     updated_labels = np.asarray(correction_result.corrected_labels, dtype=np.int64)

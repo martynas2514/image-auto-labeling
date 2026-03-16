@@ -327,6 +327,54 @@ wheels = [
 ]
 
 [[package]]
+name = "image-bootstrap"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
+    { name = "torch" },
+    { name = "torchvision" },
+    { name = "tqdm" },
+    { name = "umap-learn" },
+]
+
+[package.optional-dependencies]
+notebooks = [
+    { name = "marimo" },
+    { name = "pandas" },
+    { name = "plotly" },
+    { name = "pyzmq" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "marimo", marker = "extra == 'notebooks'" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "pandas", marker = "extra == 'notebooks'", specifier = ">=3.0.1" },
+    { name = "plotly", marker = "extra == 'notebooks'", specifier = ">=6.6.0" },
+    { name = "pyzmq", marker = "extra == 'notebooks'", specifier = ">=27.1.0" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
+    { name = "torch" },
+    { name = "torchvision" },
+    { name = "tqdm" },
+    { name = "umap-learn", specifier = ">=0.5.11" },
+]
+provides-extras = ["notebooks"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest" }]
+
+[[package]]
 name = "iniconfig"
 version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -771,54 +819,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/48/2f/6334aec331f57485a642a7c8be03cb286f29111ae71c46c38b363230063c/matplotlib-3.10.8-pp311-pypy311_pp73-macosx_11_0_arm64.whl", hash = "sha256:9153c3292705be9f9c64498a8872118540c3f4123d1a1c840172edf262c8be4a", size = 8136817, upload-time = "2025-12-10T22:56:47.339Z" },
     { url = "https://files.pythonhosted.org/packages/73/e4/6d6f14b2a759c622f191b2d67e9075a3f56aaccb3be4bb9bb6890030d0a0/matplotlib-3.10.8-pp311-pypy311_pp73-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:1ae029229a57cd1e8fe542485f27e7ca7b23aa9e8944ddb4985d0bc444f1eca2", size = 8713867, upload-time = "2025-12-10T22:56:48.954Z" },
 ]
-
-[[package]]
-name = "mnist-bootstrap"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "matplotlib" },
-    { name = "numpy" },
-    { name = "scikit-learn" },
-    { name = "scipy" },
-    { name = "torch" },
-    { name = "torchvision" },
-    { name = "tqdm" },
-    { name = "umap-learn" },
-]
-
-[package.optional-dependencies]
-notebooks = [
-    { name = "marimo" },
-    { name = "pandas" },
-    { name = "plotly" },
-    { name = "pyzmq" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "marimo", marker = "extra == 'notebooks'" },
-    { name = "matplotlib" },
-    { name = "numpy" },
-    { name = "pandas", marker = "extra == 'notebooks'", specifier = ">=3.0.1" },
-    { name = "plotly", marker = "extra == 'notebooks'", specifier = ">=6.6.0" },
-    { name = "pyzmq", marker = "extra == 'notebooks'", specifier = ">=27.1.0" },
-    { name = "scikit-learn" },
-    { name = "scipy" },
-    { name = "torch" },
-    { name = "torchvision" },
-    { name = "tqdm" },
-    { name = "umap-learn", specifier = ">=0.5.11" },
-]
-provides-extras = ["notebooks"]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest" }]
 
 [[package]]
 name = "mpmath"

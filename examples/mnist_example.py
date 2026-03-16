@@ -1,17 +1,33 @@
-"""
-Run the MNIST pipeline end to end from a plain Python script.
-
-This example downloads MNIST through ``torchvision``, runs the bootstrap
-pipeline, and saves both the pipeline outputs and the final evaluation
-artifacts under the chosen output directory.
-"""
+"""Run the generic bootstrap pipeline on the full MNIST example split."""
 
 from __future__ import annotations
 
 import argparse
 import logging
 from pathlib import Path
-import sys
+
+try:
+    from examples.common import (
+        add_common_bootstrap_args,
+        build_pipeline_config,
+        configure_logging,
+        ensure_project_root_on_path,
+        find_project_root,
+    )
+    from examples.mnist_common import (
+        load_mnist_datasets,
+    )
+except ModuleNotFoundError:
+    from common import (  # type: ignore[no-redef]
+        add_common_bootstrap_args,
+        build_pipeline_config,
+        configure_logging,
+        ensure_project_root_on_path,
+        find_project_root,
+    )
+    from mnist_common import (  # type: ignore[no-redef]
+        load_mnist_datasets,
+    )
 
 
 LOGGER = logging.getLogger(__name__)
@@ -20,195 +36,27 @@ LOGGER = logging.getLogger(__name__)
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for the MNIST example."""
     parser = argparse.ArgumentParser(
-        description="Download MNIST, run the pipeline, and save evaluation outputs."
+        description=(
+            "Download MNIST, use the test split as seed data and the training "
+            "split as target data, then run the generic bootstrapping pipeline."
+        )
     )
-    parser.add_argument("--data-dir", type=Path, default=Path("data"))
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=Path("outputs/examples/mnist_example"),
-    )
-    parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--max-epochs", type=int, default=40)
-    parser.add_argument("--early-stop-patience", type=int, default=4)
-    parser.add_argument("--cross-entropy-smoothing", type=float, default=0.1)
-    parser.add_argument("--learning-rate", type=float, default=1e-3)
-    parser.add_argument("--device", type=str, default=None)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--iterative-bootstrap",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-    )
-    parser.add_argument("--bootstrap-iterations", type=int, default=10)
-    parser.add_argument("--pseudo-mask-threshold", type=float, default=0.8)
-    parser.add_argument("--correction-threshold", type=float, default=0.5)
-    parser.add_argument("--manual-review-threshold", type=float, default=0.7)
-    parser.add_argument("--bootstrap-epochs", type=int, default=4)
-    parser.add_argument("--bootstrap-patience", type=int, default=1)
-    parser.add_argument("--bootstrap-lr", type=float, default=5e-4)
-    parser.add_argument(
-        "--download",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Download MNIST if it is not already present in data-dir.",
-    )
-    return parser.parse_args()
-
-
-def configure_logging() -> None:
-    """Configure a concise logging format for the example script."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        force=True,
-    )
-
-
-def find_project_root(start: Path) -> Path:
-    """Locate the repository root so local imports work from the example path."""
-    for candidate in (start, *start.parents):
-        if (candidate / "src").is_dir() and (candidate / "pyproject.toml").is_file():
-            return candidate
-    raise RuntimeError("Could not find the project root from the current path.")
-
-
-def ensure_project_root_on_path(project_root: Path) -> None:
-    """Add the repository root to ``sys.path`` if it is not already present."""
-    project_root_str = str(project_root)
-    if project_root_str not in sys.path:
-        sys.path.insert(0, project_root_str)
-
-
-def load_mnist_datasets(
-    data_dir: Path,
-    *,
-    download: bool,
-) -> tuple[object, object]:
-    """Load the MNIST seed and target datasets via ``torchvision``."""
-    try:
-        from torchvision import datasets, transforms
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "torchvision is required for this example. Run "
-            "`uv sync` and then "
-            "`uv run python examples/mnist_example.py`."
-        ) from exc
-
-    image_transform = transforms.ToTensor()
-    seed_dataset = datasets.MNIST(
-        root=str(data_dir),
-        train=False,
-        download=download,
-        transform=image_transform,
-    )
-    target_dataset = datasets.MNIST(
-        root=str(data_dir),
-        train=True,
-        download=download,
-        transform=image_transform,
-    )
-    return seed_dataset, target_dataset
-
-
-def save_evaluation_artifacts(
-    *,
-    batch_size: int,
-    num_workers: int,
-    output_dir: Path,
-    result: object,
-    target_dataset: object,
-) -> None:
-    """Compute and save ground-truth evaluation outputs for the target split."""
-    from torch.utils.data import DataLoader
-
-    from src.evaluation import (
-        classification_report_text,
-        compute_metrics,
-        save_confusion_matrix_figure,
-        save_embedding_visualization,
-    )
-    from src.train_embedder import extract_embeddings
-
-    try:
-        device = next(result.model.parameters()).device
-    except StopIteration:
-        raise ValueError("The trained model has no parameters to infer a device from.")
-
-    target_loader = DataLoader(
-        target_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-    )
-    target_embeddings, _, target_true_labels = extract_embeddings(
-        result.model,
-        target_loader,
-        device,
-        return_targets=True,
-    )
-
-    figures_dir = output_dir / "figures"
-    metrics_dir = output_dir / "metrics"
-    figures_dir.mkdir(parents=True, exist_ok=True)
-    metrics_dir.mkdir(parents=True, exist_ok=True)
-
-    save_embedding_visualization(
-        target_embeddings,
-        target_true_labels,
-        figures_dir / "target_ground_truth_labels_umap.png",
-        title="Target Embeddings (Ground-Truth Labels)",
-        legend_title="Label",
-    )
-    save_confusion_matrix_figure(
-        target_true_labels,
-        result.initial_labels,
-        figures_dir / "confusion_initial_labels.png",
-        title="Initial Labels vs Ground Truth",
-    )
-    save_confusion_matrix_figure(
-        target_true_labels,
-        result.final_labels,
-        figures_dir / "confusion_final_labels.png",
-        title="Final Labels vs Ground Truth",
-    )
-
-    initial_report = classification_report_text(
-        target_true_labels,
-        result.initial_labels,
-    )
-    final_report = classification_report_text(
-        target_true_labels,
-        result.final_labels,
-    )
-    (metrics_dir / "classification_report_initial.txt").write_text(
-        initial_report,
-        encoding="utf-8",
-    )
-    (metrics_dir / "classification_report_final.txt").write_text(
-        final_report,
-        encoding="utf-8",
-    )
-
-    initial_metrics = compute_metrics(target_true_labels, result.initial_labels)
-    final_metrics = compute_metrics(target_true_labels, result.final_labels)
-
-    LOGGER.info("Initial metrics: %s", initial_metrics)
-    LOGGER.info("Final metrics: %s", final_metrics)
-    LOGGER.info(
-        "Saved evaluation artifacts to %s",
-        output_dir,
-    )
+    return add_common_bootstrap_args(
+        parser,
+        default_output_dir=Path("outputs/examples/mnist_example"),
+        download_help_text="Download MNIST if it is not already present in data-dir.",
+    ).parse_args()
 
 
 def main() -> None:
-    """Download MNIST, run the pipeline, and save output artifacts."""
+    """Run the generic pipeline on the full MNIST example split."""
     configure_logging()
     args = parse_args()
+
     project_root = find_project_root(Path(__file__).resolve())
     ensure_project_root_on_path(project_root)
 
-    from src.run_pipeline import PipelineConfig, run_pipeline
+    from src.run_pipeline import run_pipeline
 
     data_dir = project_root / args.data_dir
     output_dir = project_root / args.output_dir
@@ -218,44 +66,18 @@ def main() -> None:
         data_dir,
         download=args.download,
     )
-
-    config = PipelineConfig(
+    config = build_pipeline_config(
+        args,
         data_dir=data_dir,
         output_dir=output_dir,
         seed_dataset=seed_dataset,
         target_dataset=target_dataset,
-        batch_size=args.batch_size,
-        max_epochs=args.max_epochs,
-        early_stop_patience=args.early_stop_patience,
-        cross_entropy_smoothing=args.cross_entropy_smoothing,
-        learning_rate=args.learning_rate,
-        device=args.device,
-        seed=args.seed,
-        iterative_bootstrap=args.iterative_bootstrap,
-        bootstrap_iterations=args.bootstrap_iterations,
-        pseudo_mask_threshold=args.pseudo_mask_threshold,
-        correction_threshold=args.correction_threshold,
-        manual_review_threshold=args.manual_review_threshold,
-        bootstrap_epochs=args.bootstrap_epochs,
-        bootstrap_patience=args.bootstrap_patience,
-        bootstrap_lr=args.bootstrap_lr,
     )
 
     LOGGER.info("Running pipeline with outputs under %s", output_dir)
     result = run_pipeline(config)
-    save_evaluation_artifacts(
-        batch_size=config.batch_size,
-        num_workers=config.num_workers,
-        output_dir=result.output_dirs["base"],
-        result=result,
-        target_dataset=target_dataset,
-    )
-
     LOGGER.info("Model checkpoint: %s", result.model_checkpoint_path)
-    LOGGER.info(
-        "Final labels archive: %s",
-        result.output_dirs["labels"] / "final_labels.npz",
-    )
+    LOGGER.info("Final labels archive: %s", result.output_dirs["labels"] / "final_labels.npz")
     LOGGER.info(
         "Diagnostics JSON: %s",
         result.output_dirs["metrics"] / "pipeline_diagnostics.json",

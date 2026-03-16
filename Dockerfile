@@ -6,10 +6,9 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync
 
 COPY src ./src
-COPY run_mnist_bootstrapping.py ./
+COPY examples ./examples
 
 ENV MPLBACKEND=Agg
 
-CMD ["uv", "run", "python", "run_mnist_bootstrapping.py"]
-
+CMD ["uv", "run", "python", "-m", "src.run_pipeline", "--help"]
 

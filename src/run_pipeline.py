@@ -1,9 +1,10 @@
-"""Run the bootstrap pipeline and save labels, confidences, and diagnostics."""
+"""Run the generic bootstrap pipeline and save labels, diagnostics, and outputs."""
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, fields
+import importlib
 import logging
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -14,15 +15,31 @@ from torch import nn
 from torch.utils.data import Dataset
 
 from src.bootstrap import run_iterative_bootstrap
-from src.data import PseudoLabelDataModule, TensorFileDataset, IndexableDataset
-from src.evaluation import save_embedding_visualization
-from src.pseudo_label import generate_pseudo_labels
+from src.data import IndexableDataset, PseudoLabelDataModule, TensorFileDataset
+from src.evaluation import (
+    classification_report_text,
+    compute_metrics,
+    save_confusion_matrix_figure,
+    save_embedding_visualization,
+)
 from src.model import create_model
+from src.pseudo_label import generate_pseudo_labels
 from src.train_embedder import extract_embeddings, save_model_checkpoint, train_model
 from src.utils import ensure_output_dirs, save_json, set_seed
 
 LOGGER = logging.getLogger(__name__)
 
+
+class ModelFactory(Protocol):
+    """Protocol for custom model factories accepted by the pipeline."""
+
+    def __call__(
+        self,
+        *,
+        num_classes: int,
+        sample_shape: tuple[int, ...],
+    ) -> nn.Module:
+        """Build a model that returns ``(embeddings, logits)`` from ``forward``."""
 
 
 @dataclass(frozen=True)
@@ -35,8 +52,7 @@ class PipelineConfig:
     - file-backed datasets via ``seed_dataset_path`` and ``target_dataset_path``
 
     Seed datasets must yield labeled ``(image, label)`` samples. Target
-    datasets must yield the same shape, although target labels are not used by
-    the pipeline stages themselves.
+    datasets may provide labels for evaluation, but they are optional.
     """
 
     data_dir: Path = Path("./data")
@@ -57,10 +73,14 @@ class PipelineConfig:
     device: str | None = None
     seed: int = 42
     num_classes: int | None = None
+    model_factory_path: str | None = None
     iterative_bootstrap: bool = False
     bootstrap_iterations: int = 10
     pseudo_mask_threshold: float = 0.9
     correction_threshold: float = 0.9
+    knn_k: int = 10
+    knn_min_vote_ratio: float = 0.7
+    use_knn_agreement: bool = True
     manual_review_threshold: float = 0.98
     bootstrap_epochs: int = 4
     bootstrap_patience: int = 1
@@ -69,12 +89,7 @@ class PipelineConfig:
     bootstrap_optimizer: str = "SGD"
 
     def __post_init__(self) -> None:
-        """Validate scalar settings and dataset-source configuration.
-
-        Raises:
-            ValueError: If a numeric setting is out of range or the dataset
-                source configuration is incomplete or ambiguous.
-        """
+        """Validate scalar settings and dataset-source configuration."""
         has_dataset_objects = (
             self.seed_dataset is not None and self.target_dataset is not None
         )
@@ -105,12 +120,20 @@ class PipelineConfig:
                 raise ValueError(f"Invalid device string: {self.device}") from exc
         if self.num_classes is not None and self.num_classes < 1:
             raise ValueError("num_classes must be >= 1")
+        if self.model_factory_path is not None and ":" not in self.model_factory_path:
+            raise ValueError(
+                "model_factory_path must use the 'module.path:callable_name' format"
+            )
         if self.bootstrap_iterations < 1:
             raise ValueError("bootstrap_iterations must be >= 1")
         if not 0 <= self.pseudo_mask_threshold <= 1:
             raise ValueError("pseudo_mask_threshold must be between 0 and 1")
         if not 0 <= self.correction_threshold <= 1:
             raise ValueError("correction_threshold must be between 0 and 1")
+        if self.knn_k < 1:
+            raise ValueError("knn_k must be >= 1")
+        if not 0 <= self.knn_min_vote_ratio <= 1:
+            raise ValueError("knn_min_vote_ratio must be between 0 and 1")
         if not 0 <= self.manual_review_threshold <= 1:
             raise ValueError("manual_review_threshold must be between 0 and 1")
         if self.bootstrap_epochs < 1:
@@ -133,11 +156,7 @@ class PipelineConfig:
             )
 
     def load_datasets(self) -> tuple[Dataset[Any], Dataset[Any]]:
-        """Load and return the configured seed and target datasets.
-
-        Returns:
-            The seed dataset and target dataset used by the pipeline.
-        """
+        """Load and return the configured seed and target datasets."""
         if self.seed_dataset is not None and self.target_dataset is not None:
             return self.seed_dataset, self.target_dataset
         assert self.seed_dataset_path is not None
@@ -148,12 +167,7 @@ class PipelineConfig:
         )
 
     def to_diagnostics_config(self) -> dict[str, object]:
-        """Return a JSON-safe config payload for saved diagnostics.
-
-        Runtime-only dataset objects are excluded because they are not
-        serializable. Paths are converted to strings so the payload can be
-        written directly to JSON.
-        """
+        """Return a JSON-safe config payload for saved diagnostics."""
         serialized_config = {
             field.name: getattr(self, field.name)
             for field in fields(self)
@@ -184,21 +198,7 @@ class PipelineConfig:
 
 @dataclass(frozen=True)
 class PipelineResult:
-    """Store the main outputs produced by the bootstrap pipeline.
-
-    Attributes:
-        model: Final model instance after optional bootstrap fine-tuning.
-        model_checkpoint_path: Path to the saved model checkpoint.
-        initial_labels: Pseudo-labels produced by the initial clustering step.
-        initial_confidences: Confidence scores aligned with
-            ``initial_labels``.
-        final_labels: Final labels returned by the pipeline.
-        final_confidences: Confidence scores aligned with ``final_labels``.
-        changed_mask: Boolean mask showing which labels changed relative to
-            the initial clustering output.
-        output_dirs: Output directory mapping returned by
-            ``ensure_output_dirs``.
-    """
+    """Store the main outputs produced by the bootstrap pipeline."""
 
     model: nn.Module
     model_checkpoint_path: Path
@@ -208,16 +208,12 @@ class PipelineResult:
     final_confidences: np.ndarray
     changed_mask: np.ndarray
     output_dirs: dict[str, Path]
+    target_ground_truth_available: bool = False
 
 
 def parse_args() -> PipelineConfig:
-    """Parse CLI arguments and build a validated pipeline config.
-
-    Returns:
-        A validated ``PipelineConfig`` instance built from command-line
-        arguments.
-    """
-    parser = argparse.ArgumentParser(description="Bootstrapping pipeline")
+    """Parse CLI arguments and build a validated pipeline config."""
+    parser = argparse.ArgumentParser(description="Generic image bootstrapping pipeline")
     parser.add_argument("--data-dir", type=Path, default=Path("./data"))
     parser.add_argument("--output-dir", type=Path, default=Path("./outputs"))
     parser.add_argument("--seed-dataset-path", type=Path, default=None)
@@ -234,10 +230,18 @@ def parse_args() -> PipelineConfig:
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-classes", type=int, default=None)
+    parser.add_argument("--model-factory-path", type=str, default=None)
     parser.add_argument("--iterative-bootstrap", action="store_true")
     parser.add_argument("--bootstrap-iterations", type=int, default=10)
     parser.add_argument("--pseudo-mask-threshold", type=float, default=0.9)
     parser.add_argument("--correction-threshold", type=float, default=0.9)
+    parser.add_argument("--knn-k", type=int, default=10)
+    parser.add_argument("--knn-min-vote-ratio", type=float, default=0.7)
+    parser.add_argument(
+        "--use-knn-agreement",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--manual-review-threshold", type=float, default=0.98)
     parser.add_argument("--bootstrap-epochs", type=int, default=4)
     parser.add_argument("--bootstrap-patience", type=int, default=1)
@@ -263,10 +267,14 @@ def parse_args() -> PipelineConfig:
         device=args.device,
         seed=args.seed,
         num_classes=args.num_classes,
+        model_factory_path=args.model_factory_path,
         iterative_bootstrap=args.iterative_bootstrap,
         bootstrap_iterations=args.bootstrap_iterations,
         pseudo_mask_threshold=args.pseudo_mask_threshold,
         correction_threshold=args.correction_threshold,
+        knn_k=args.knn_k,
+        knn_min_vote_ratio=args.knn_min_vote_ratio,
+        use_knn_agreement=args.use_knn_agreement,
         manual_review_threshold=args.manual_review_threshold,
         bootstrap_epochs=args.bootstrap_epochs,
         bootstrap_patience=args.bootstrap_patience,
@@ -279,37 +287,37 @@ def parse_args() -> PipelineConfig:
 def run_pipeline(config: PipelineConfig) -> PipelineResult:
     """Run the end-to-end bootstrap pipeline.
 
-    The pipeline performs these stages in order:
-
-    1. Set random seeds and output locations.
-    2. Load the configured seed and target datasets.
-    3. Train the initial model on the seed dataset only.
-    4. Extract embeddings for seed and target samples.
-    5. Cluster target embeddings and assign initial pseudo-labels.
-    6. Optionally run iterative bootstrap refinement.
-    7. Save labels, checkpoint, visualization, and diagnostics.
-
     Args:
-        config: Validated runtime configuration for the pipeline.
+        config:
+            Validated runtime configuration for the pipeline.
 
     Returns:
         A ``PipelineResult`` containing the final model and saved outputs.
     """
-    # Initialize reproducibility and output locations before any data or model
-    # objects are created.
     set_seed(config.seed)
     output_dirs = ensure_output_dirs(config.output_dir)
     device = _resolve_runtime_device(config.device)
     LOGGER.info("Using device: %s", device)
 
-    # Load the labeled seed split and the unlabeled target split, then build
-    # the shared dataloaders used across training, inference, and bootstrap.
     seed_dataset_raw, target_dataset_raw = config.load_datasets()
     seed_dataset = cast(IndexableDataset, seed_dataset_raw)
     target_dataset = cast(IndexableDataset, target_dataset_raw)
 
+    seed_original_labels = _extract_required_labels(seed_dataset, dataset_name="seed")
+    seed_encoded_labels, class_labels = _encode_class_labels(seed_original_labels)
+    num_classes = int(class_labels.shape[0])
+    if config.num_classes is not None and config.num_classes != num_classes:
+        raise ValueError(
+            "num_classes must match the number of unique seed labels in the dataset"
+        )
+
+    sample_shape = _infer_sample_shape(seed_dataset)
+    encoded_seed_dataset = EncodedLabelDataset(
+        base_dataset=seed_dataset_raw,
+        encoded_labels=seed_encoded_labels,
+    )
     data_module = PseudoLabelDataModule(
-        seed_dataset=seed_dataset_raw,
+        seed_dataset=encoded_seed_dataset,
         inference_dataset=target_dataset_raw,
         val_ratio=config.val_ratio,
         batch_size=config.batch_size,
@@ -317,19 +325,11 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
         num_workers=config.num_workers,
     )
 
-    seed_labels = np.asarray(
-        [int(seed_dataset[index][1]) for index in range(len(seed_dataset))],
-        dtype=np.int64,
+    model = _create_pipeline_model(
+        config=config,
+        num_classes=num_classes,
+        sample_shape=sample_shape,
     )
-
-    num_classes = (
-        config.num_classes
-        if config.num_classes is not None
-        else int(np.unique(seed_labels).size)
-    )
-
-    # Stage 1: train the initial classifier/embedder only on the seed set.
-    model = create_model(num_classes=num_classes)
     model = train_model(
         model=model,
         train_loader=data_module.train_dataloader(),
@@ -343,8 +343,6 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
         optimizer_name=config.optimizer_name,
     )
 
-    # Stage 2: extract embeddings for both seed and target samples so the
-    # target set can be clustered in embedding space.
     seed_embeddings, _ = extract_embeddings(
         model,
         data_module.seed_embedding_dataloader(),
@@ -356,37 +354,34 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
         device,
     )
 
-    # Stage 3: cluster target embeddings and map each cluster to a semantic
-    # digit class using the labeled seed embeddings.
     pseudo_result = generate_pseudo_labels(
         seed_embeddings=seed_embeddings,
         target_embeddings=target_embeddings,
-        seed_labels=seed_labels,
+        seed_labels=seed_encoded_labels,
         num_clusters=num_classes,
         random_state=config.seed,
     )
 
+    initial_labels = _decode_class_labels(pseudo_result.hard_labels, class_labels)
     save_embedding_visualization(
         target_embeddings,
-        pseudo_result.hard_labels,
+        initial_labels,
         output_dirs["figures"] / "initial_target_labels_umap.png",
-        title="Target Embeddings (KMeans Labels)",
-        legend_title="Label",
+        title="Target Embeddings (Initial Pseudo-Labels)",
+        legend_title="Class",
     )
 
     final_model = model
     final_target_embeddings = target_embeddings
-    final_labels = pseudo_result.hard_labels
+    final_labels_encoded = pseudo_result.hard_labels
     final_confidences = pseudo_result.confidences
-    changed_mask = np.zeros_like(final_labels, dtype=bool)
+    changed_mask = np.zeros_like(final_labels_encoded, dtype=bool)
     final_diagnostics: dict[str, object] = {
         "mode": "initial_clustering",
         "changed_labels": 0,
         "changed_ratio": 0.0,
     }
 
-    # Stage 4: optionally refine the initial pseudo-labels by fine-tuning on
-    # confident samples and correcting likely mistakes.
     if config.iterative_bootstrap:
         data_module.set_pseudo_labels(
             pseudo_result.hard_labels,
@@ -399,6 +394,9 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
             max_iterations=config.bootstrap_iterations,
             pseudo_mask_threshold=config.pseudo_mask_threshold,
             correction_high_confidence_threshold=config.correction_threshold,
+            knn_k=config.knn_k,
+            knn_min_vote_ratio=config.knn_min_vote_ratio,
+            use_knn_agreement=config.use_knn_agreement,
             finetune_max_epochs=config.bootstrap_epochs,
             finetune_early_stop_patience=config.bootstrap_patience,
             finetune_early_stop_min_delta=config.bootstrap_min_delta,
@@ -412,7 +410,7 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
             data_module.inference_dataloader(),
             device,
         )
-        final_labels = bootstrap_result.final_labels
+        final_labels_encoded = bootstrap_result.final_labels
         final_confidences = bootstrap_result.final_confidences
         changed_mask = bootstrap_result.changed_from_initial_mask
         final_diagnostics = {
@@ -423,18 +421,20 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
             "stability_summary": bootstrap_result.stability_summary,
         }
 
-    # Stage 5: persist the model, label artifacts, and diagnostics so the
-    # generated pseudo-labeled target set can be reused outside this run.
+    final_labels = _decode_class_labels(final_labels_encoded, class_labels)
     model_checkpoint_path = output_dirs["models"] / "bootstrap_model.pt"
     save_model_checkpoint(final_model, model_checkpoint_path)
+
     diagnostics_config = config.to_diagnostics_config()
     diagnostics_config["resolved_num_classes"] = num_classes
+    diagnostics_config["resolved_sample_shape"] = list(sample_shape)
+    diagnostics_config["class_labels"] = class_labels.tolist()
     diagnostics_config["seed_dataset_type"] = type(seed_dataset_raw).__name__
     diagnostics_config["target_dataset_type"] = type(target_dataset_raw).__name__
 
     np.savez_compressed(
         output_dirs["labels"] / "initial_pseudo_labels.npz",
-        labels=pseudo_result.hard_labels,
+        labels=initial_labels,
         confidences=pseudo_result.confidences,
         cluster_ids=pseudo_result.cluster_ids,
     )
@@ -447,10 +447,30 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
     _save_prelabeled_target_dataset(
         output_path=output_dirs["labels"] / "prelabeled_target_dataset.npz",
         target_dataset=target_dataset,
-        initial_labels=pseudo_result.hard_labels,
+        initial_labels=initial_labels,
         final_labels=final_labels,
         final_confidences=final_confidences,
         changed_mask=changed_mask,
+        manual_review_threshold=config.manual_review_threshold,
+    )
+
+    save_embedding_visualization(
+        final_target_embeddings,
+        final_labels,
+        output_dirs["figures"] / "final_target_labels_umap.png",
+        title="Target Embeddings (Final Labels)",
+        legend_title="Class",
+    )
+
+    target_true_labels = _extract_optional_labels(target_dataset)
+    ground_truth_evaluation = _save_ground_truth_evaluation_artifacts(
+        output_dirs=output_dirs,
+        class_labels=class_labels,
+        target_true_labels=target_true_labels,
+        initial_labels=initial_labels,
+        final_labels=final_labels,
+        final_confidences=final_confidences,
+        final_target_embeddings=final_target_embeddings,
         manual_review_threshold=config.manual_review_threshold,
     )
 
@@ -464,7 +484,7 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
             ),
             "target_sample_count": int(final_labels.shape[0]),
             "cluster_to_class": {
-                str(cluster_id): int(class_id)
+                str(cluster_id): int(class_labels[class_id])
                 for cluster_id, class_id in pseudo_result.cluster_to_class.items()
             },
             "prelabeled_target_dataset": {
@@ -478,34 +498,39 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
                 ),
             },
             "final_labeling": final_diagnostics,
+            "ground_truth_evaluation": ground_truth_evaluation,
         },
         output_dirs["metrics"] / "pipeline_diagnostics.json",
-    )
-    save_embedding_visualization(
-        final_target_embeddings,
-        final_labels,
-        output_dirs["figures"] / "final_target_labels_umap.png",
-        title="Target Embeddings (Final Labels)",
-        legend_title="Label",
     )
     LOGGER.info("Pipeline complete. Outputs written to %s", config.output_dir)
 
     return PipelineResult(
         model=final_model,
         model_checkpoint_path=model_checkpoint_path,
-        initial_labels=pseudo_result.hard_labels,
+        initial_labels=initial_labels,
         initial_confidences=pseudo_result.confidences,
         final_labels=final_labels,
         final_confidences=final_confidences,
         changed_mask=changed_mask,
         output_dirs=output_dirs,
+        target_ground_truth_available=target_true_labels is not None,
     )
 
 
 def main() -> None:
     """Run the command-line entry point for the pipeline."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    run_pipeline(parse_args())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        force=True,
+    )
+    result = run_pipeline(parse_args())
+    LOGGER.info("Model checkpoint: %s", result.model_checkpoint_path)
+    LOGGER.info("Final labels archive: %s", result.output_dirs["labels"] / "final_labels.npz")
+    LOGGER.info(
+        "Diagnostics JSON: %s",
+        result.output_dirs["metrics"] / "pipeline_diagnostics.json",
+    )
 
 
 def _resolve_runtime_device(device_name: str | None) -> torch.device:
@@ -527,6 +552,281 @@ def _resolve_runtime_device(device_name: str | None) -> torch.device:
     return device
 
 
+def _infer_sample_shape(dataset: IndexableDataset) -> tuple[int, ...]:
+    """Infer the image tensor shape from the first dataset sample."""
+    if len(dataset) == 0:
+        raise ValueError("seed_dataset must not be empty")
+
+    sample = dataset[0]
+    if not isinstance(sample, (tuple, list)) or len(sample) < 1:
+        raise TypeError("dataset samples must be tuple-like with an image first")
+
+    image = sample[0]
+    if not isinstance(image, torch.Tensor):
+        raise TypeError("dataset image must be a torch.Tensor")
+    return tuple(int(dim) for dim in image.shape)
+
+
+def _extract_required_labels(
+    dataset: IndexableDataset,
+    *,
+    dataset_name: str,
+) -> np.ndarray:
+    """Extract labels from a dataset and require that they are fully present."""
+    labels = _extract_optional_labels(dataset)
+    if labels is None:
+        raise ValueError(f"{dataset_name}_dataset must provide ground-truth labels")
+    return labels
+
+
+def _extract_optional_labels(dataset: IndexableDataset) -> np.ndarray | None:
+    """Return dataset labels when available, otherwise ``None``."""
+    labels: list[int] = []
+    for index in range(len(dataset)):
+        sample = dataset[index]
+        if not isinstance(sample, (tuple, list)) or len(sample) < 2:
+            return None
+
+        label_value = sample[1]
+        if isinstance(label_value, torch.Tensor):
+            label_array = label_value.detach().cpu().numpy().reshape(-1)
+        else:
+            label_array = np.asarray(label_value).reshape(-1)
+        if label_array.size != 1:
+            raise ValueError("dataset labels must be scalar values")
+        labels.append(int(label_array.item()))
+
+    if not labels:
+        raise ValueError("dataset must not be empty")
+
+    labels_array = np.asarray(labels, dtype=np.int64)
+    if np.any(labels_array < 0):
+        return None
+    return labels_array
+
+
+def _encode_class_labels(labels: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Encode arbitrary class labels into a contiguous ``0..C-1`` space."""
+    class_labels, encoded_labels = np.unique(labels, return_inverse=True)
+    return encoded_labels.astype(np.int64), class_labels.astype(np.int64)
+
+
+def _decode_class_labels(
+    encoded_labels: np.ndarray,
+    class_labels: np.ndarray,
+) -> np.ndarray:
+    """Decode contiguous class ids back to the original dataset labels."""
+    return np.asarray(class_labels[encoded_labels], dtype=np.int64)
+
+
+def _create_pipeline_model(
+    *,
+    config: PipelineConfig,
+    num_classes: int,
+    sample_shape: tuple[int, ...],
+) -> nn.Module:
+    """Create the configured model and validate any custom model contract."""
+    if config.model_factory_path is None:
+        return create_model(num_classes=num_classes, sample_shape=sample_shape)
+
+    factory = _load_model_factory(config.model_factory_path)
+    model = factory(num_classes=num_classes, sample_shape=sample_shape)
+    if not isinstance(model, nn.Module):
+        raise TypeError("model_factory_path must resolve to a callable returning nn.Module")
+    _validate_custom_model_contract(
+        model=model,
+        num_classes=num_classes,
+        sample_shape=sample_shape,
+    )
+    return model
+
+
+def _load_model_factory(model_factory_path: str) -> ModelFactory:
+    """Load a model factory from ``module.path:callable_name`` syntax."""
+    module_path, callable_name = model_factory_path.split(":", maxsplit=1)
+    if not module_path or not callable_name:
+        raise ValueError(
+            "model_factory_path must use the 'module.path:callable_name' format"
+        )
+
+    module = importlib.import_module(module_path)
+    factory = getattr(module, callable_name, None)
+    if factory is None:
+        raise AttributeError(
+            f"Module '{module_path}' does not define '{callable_name}'"
+        )
+    if not callable(factory):
+        raise TypeError(f"Resolved object '{model_factory_path}' is not callable")
+    return cast(ModelFactory, factory)
+
+
+def _validate_custom_model_contract(
+    *,
+    model: nn.Module,
+    num_classes: int,
+    sample_shape: tuple[int, ...],
+) -> None:
+    """Validate that a custom model returns ``(embeddings, logits)``."""
+    was_training = model.training
+    model.eval()
+    example_batch = torch.zeros((2, *sample_shape), dtype=torch.float32)
+    with torch.inference_mode():
+        output = model(example_batch)
+    if was_training:
+        model.train()
+
+    if not isinstance(output, tuple) or len(output) != 2:
+        raise TypeError(
+            "Custom models must return a tuple of (embeddings, logits) from forward"
+        )
+
+    embeddings, logits = output
+    if not isinstance(embeddings, torch.Tensor) or not isinstance(logits, torch.Tensor):
+        raise TypeError("Custom model forward outputs must both be torch.Tensor")
+    if embeddings.shape[0] != example_batch.shape[0]:
+        raise ValueError("Custom model embeddings must preserve the batch dimension")
+    if logits.shape != (example_batch.shape[0], num_classes):
+        raise ValueError(
+            "Custom model logits must have shape [batch_size, num_classes]"
+        )
+
+
+def _save_ground_truth_evaluation_artifacts(
+    *,
+    output_dirs: dict[str, Path],
+    class_labels: np.ndarray,
+    target_true_labels: np.ndarray | None,
+    initial_labels: np.ndarray,
+    final_labels: np.ndarray,
+    final_confidences: np.ndarray,
+    final_target_embeddings: np.ndarray,
+    manual_review_threshold: float,
+) -> dict[str, object]:
+    """Save target-ground-truth evaluation artifacts when labels are available."""
+    if target_true_labels is None:
+        LOGGER.info(
+            "Target dataset labels not available. Skipping ground-truth evaluation outputs."
+        )
+        return {"available": False}
+
+    figures_dir = output_dirs["figures"]
+    metrics_dir = output_dirs["metrics"]
+    class_label_list = [int(label) for label in class_labels.tolist()]
+
+    save_embedding_visualization(
+        final_target_embeddings,
+        target_true_labels,
+        figures_dir / "target_ground_truth_labels_umap.png",
+        title="Target Embeddings (Ground-Truth Labels)",
+        legend_title="Class",
+    )
+    save_confusion_matrix_figure(
+        target_true_labels,
+        initial_labels,
+        figures_dir / "confusion_initial_labels.png",
+        title="Initial Labels vs Ground Truth",
+        class_labels=class_label_list,
+    )
+    save_confusion_matrix_figure(
+        target_true_labels,
+        final_labels,
+        figures_dir / "confusion_final_labels.png",
+        title="Final Labels vs Ground Truth",
+        class_labels=class_label_list,
+    )
+
+    initial_report = classification_report_text(
+        target_true_labels,
+        initial_labels,
+        class_labels=class_label_list,
+    )
+    final_report = classification_report_text(
+        target_true_labels,
+        final_labels,
+        class_labels=class_label_list,
+    )
+    (metrics_dir / "classification_report_initial.txt").write_text(
+        initial_report,
+        encoding="utf-8",
+    )
+    (metrics_dir / "classification_report_final.txt").write_text(
+        final_report,
+        encoding="utf-8",
+    )
+
+    auto_labeled_mask = final_confidences >= manual_review_threshold
+    auto_labeled_report_path = (
+        metrics_dir / "classification_report_final_auto_labeled.txt"
+    )
+    auto_labeled_evaluation = _save_auto_labeled_classification_report(
+        output_path=auto_labeled_report_path,
+        target_true_labels=target_true_labels,
+        final_labels=final_labels,
+        auto_labeled_mask=auto_labeled_mask,
+        class_label_list=class_label_list,
+        manual_review_threshold=manual_review_threshold,
+    )
+
+    initial_metrics = compute_metrics(target_true_labels, initial_labels)
+    final_metrics = compute_metrics(target_true_labels, final_labels)
+    evaluation_summary = {
+        "available": True,
+        "initial_metrics": initial_metrics,
+        "final_metrics": final_metrics,
+        "final_auto_labeled_evaluation": auto_labeled_evaluation,
+    }
+    save_json(
+        evaluation_summary,
+        metrics_dir / "ground_truth_evaluation.json",
+    )
+    return evaluation_summary
+
+
+def _save_auto_labeled_classification_report(
+    *,
+    output_path: Path,
+    target_true_labels: np.ndarray,
+    final_labels: np.ndarray,
+    auto_labeled_mask: np.ndarray,
+    class_label_list: list[int],
+    manual_review_threshold: float,
+) -> dict[str, object]:
+    """Save a classification report for samples above the review threshold."""
+    selected_count = int(auto_labeled_mask.sum())
+    if selected_count == 0:
+        output_path.write_text(
+            (
+                "No samples met the manual review threshold for the final "
+                "auto-labeled subset.\n"
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "available": False,
+            "threshold": manual_review_threshold,
+            "sample_count": 0,
+            "coverage": 0.0,
+            "report_path": str(output_path),
+        }
+
+    filtered_true_labels = target_true_labels[auto_labeled_mask]
+    filtered_final_labels = final_labels[auto_labeled_mask]
+    filtered_report = classification_report_text(
+        filtered_true_labels,
+        filtered_final_labels,
+        class_labels=class_label_list,
+    )
+    output_path.write_text(filtered_report, encoding="utf-8")
+    return {
+        "available": True,
+        "threshold": manual_review_threshold,
+        "sample_count": selected_count,
+        "coverage": float(auto_labeled_mask.mean()),
+        "metrics": compute_metrics(filtered_true_labels, filtered_final_labels),
+        "report_path": str(output_path),
+    }
+
+
 def _save_prelabeled_target_dataset(
     *,
     output_path: Path,
@@ -537,20 +837,7 @@ def _save_prelabeled_target_dataset(
     changed_mask: np.ndarray,
     manual_review_threshold: float,
 ) -> None:
-    """Save the final pseudo-labeled target set with review metadata.
-
-    Args:
-        output_path: Location of the compressed NumPy archive to write.
-        target_dataset: Target samples whose images should be saved.
-        initial_labels: Initial pseudo-labels before correction.
-        final_labels: Final pseudo-labels after optional correction.
-        final_confidences: Confidence scores aligned with ``final_labels``.
-        changed_mask: Boolean mask indicating which labels changed.
-        manual_review_threshold: Confidence cutoff below which a sample should
-            be sent for manual review.
-    """
-    # Materialize the target images so the saved `.npz` can be reloaded as a
-    # standalone PyTorch-style dataset file with `images` and `labels`.
+    """Save the final pseudo-labeled target set with review metadata."""
     images = _dataset_images_to_numpy(target_dataset)
     if images.shape[0] != final_labels.shape[0]:
         raise ValueError("target_dataset length must match final_labels length")
@@ -570,23 +857,12 @@ def _save_prelabeled_target_dataset(
 
 
 def _dataset_images_to_numpy(dataset: IndexableDataset) -> np.ndarray:
-    """Convert a dataset of image samples into a single NumPy array.
-
-    Args:
-        dataset: Dataset whose samples store the image as the first element.
-
-    Returns:
-        A float32 NumPy array with shape ``(num_samples, ...)`` containing the
-        stacked image tensors.
-    """
-    # Read samples one by one so this works with any Dataset implementation
-    # that returns `(image, label)`-style tuples.
+    """Convert a dataset of image samples into a single NumPy array."""
     images: list[np.ndarray] = []
-
     for index in range(len(dataset)):
         sample = dataset[index]
-        if not isinstance(sample, tuple) or len(sample) < 1:
-            raise TypeError("Each dataset sample must be a tuple with an image first")
+        if not isinstance(sample, (tuple, list)) or len(sample) < 1:
+            raise TypeError("Each dataset sample must be tuple-like with an image first")
 
         image = sample[0]
         image_array = np.asarray(image, dtype=np.float32)
@@ -594,8 +870,42 @@ def _dataset_images_to_numpy(dataset: IndexableDataset) -> np.ndarray:
 
     if not images:
         raise ValueError("target_dataset must not be empty")
-
     return np.stack(images, axis=0)
+
+
+class EncodedLabelDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+    """Wrap a labeled dataset and replace labels with contiguous class ids."""
+
+    def __init__(
+        self,
+        *,
+        base_dataset: Dataset[Any],
+        encoded_labels: np.ndarray,
+    ) -> None:
+        """Store the wrapped dataset and encoded labels."""
+        self.base_dataset = base_dataset
+        self.encoded_labels = torch.as_tensor(encoded_labels, dtype=torch.long)
+        sized_base_dataset = cast(IndexableDataset, base_dataset)
+        if len(sized_base_dataset) != int(self.encoded_labels.shape[0]):
+            raise ValueError("encoded_labels length must match base_dataset length")
+
+    def __len__(self) -> int:
+        """Return the dataset length."""
+        sized_base_dataset = cast(IndexableDataset, self.base_dataset)
+        return len(sized_base_dataset)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the image with its encoded class label."""
+        sample = self.base_dataset[index]
+        if not isinstance(sample, (tuple, list)) or len(sample) < 1:
+            raise TypeError("base dataset samples must be tuple-like with an image first")
+
+        image = sample[0]
+        if not isinstance(image, torch.Tensor):
+            raise TypeError(
+                f"Expected dataset image to be torch.Tensor, got {type(image).__name__}"
+            )
+        return image, self.encoded_labels[index]
 
 
 if __name__ == "__main__":

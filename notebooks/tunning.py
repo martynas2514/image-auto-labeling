@@ -511,7 +511,7 @@ def _(
 
     for smoothing in smoothing_candidates:
         set_seed(42)
-        model = create_model(num_classes=10)
+        model = create_model(num_classes=10, sample_shape=(1, 28, 28))
         model = train_model(
             model=model,
             train_loader=seed_train_loader,

@@ -11,6 +11,7 @@ from src.pseudo_label import generate_pseudo_labels
 from src.data import PseudoLabelDataModule, TensorFileDataset
 from src.run_pipeline import PipelineConfig, run_pipeline
 from src.utils import ensure_output_dirs
+from examples.common import build_balanced_seed_subset
 
 
 def test_output_dirs_created(tmp_path: Path) -> None:
@@ -27,6 +28,48 @@ def test_run_pipeline_import_smoke() -> None:
     assert callable(run_pipeline.run_pipeline)
 
 
+def test_small_seed_runner_import_smoke() -> None:
+    import examples.mnist_small_seed_example as runner
+
+    assert callable(runner.main)
+
+
+def test_mnist_example_import_smoke() -> None:
+    import examples.mnist_example as runner
+
+    assert callable(runner.main)
+
+
+def test_cifar10_example_import_smoke() -> None:
+    import examples.cifar10_example as runner
+
+    assert callable(runner.main)
+
+
+def test_cifar10_example_parse_args_smoke(monkeypatch) -> None:
+    import examples.cifar10_example as runner
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["examples.cifar10_example"],
+    )
+    args = runner.parse_args()
+
+    assert args.data_dir == Path("data")
+    assert args.model_factory_path == runner.DEFAULT_MODEL_FACTORY_PATH
+    assert args.seed_sample_count is None
+
+
+def test_cifar10_model_factory_smoke() -> None:
+    from examples.cifar_models import create_wide_resnet_28_2
+
+    model = create_wide_resnet_28_2(num_classes=10, sample_shape=(3, 32, 32))
+    embeddings, logits = model(torch.zeros((2, 3, 32, 32), dtype=torch.float32))
+
+    assert embeddings.shape == (2, 128)
+    assert logits.shape == (2, 10)
+
+
 def test_tensor_file_dataset_smoke(tmp_path: Path) -> None:
     dataset_path = tmp_path / "seed_dataset.npz"
     np.savez_compressed(
@@ -41,6 +84,23 @@ def test_tensor_file_dataset_smoke(tmp_path: Path) -> None:
     assert len(dataset) == 4
     assert image.shape == (1, 4, 2)
     assert int(label) == 0
+
+
+def test_build_balanced_seed_subset_returns_balanced_count() -> None:
+    images = torch.zeros((100, 1, 2, 2), dtype=torch.float32)
+    labels = torch.repeat_interleave(torch.arange(10, dtype=torch.long), 10)
+    dataset = TensorDataset(images, labels)
+
+    subset = build_balanced_seed_subset(
+        dataset,
+        sample_count=50,
+        seed=42,
+    )
+    subset_labels = np.asarray([int(subset[index][1]) for index in range(len(subset))])
+    label_counts = np.bincount(subset_labels, minlength=10)
+
+    assert len(subset) == 50
+    assert label_counts.tolist() == [5] * 10
 
 
 def test_pseudo_label_smoke() -> None:
@@ -80,6 +140,28 @@ def test_label_correction_smoke() -> None:
     assert result.corrected_labels.shape == (120,)
     assert result.changed_mask.shape == (120,)
     assert result.classifier_knn_agreement_mask.shape == (120,)
+
+
+def test_label_correction_can_disable_knn_agreement() -> None:
+    seed_embeddings = np.array([[0.0, 0.0]], dtype=np.float32)
+    seed_labels = np.array([0], dtype=np.int64)
+    target_embeddings = np.array([[0.0, 0.0]], dtype=np.float32)
+    pseudo_labels = np.array([0], dtype=np.int64)
+    classifier_logits = np.array([[-5.0, 5.0]], dtype=np.float32)
+
+    result = correct_pseudo_labels(
+        target_embeddings=target_embeddings,
+        pseudo_labels=pseudo_labels,
+        seed_embeddings=seed_embeddings,
+        seed_labels=seed_labels,
+        classifier_logits=classifier_logits,
+        high_confidence_threshold=0.0,
+        use_knn_agreement=False,
+    )
+
+    assert result.corrected_labels.tolist() == [1]
+    assert result.changed_mask.tolist() == [True]
+    assert result.classifier_knn_agreement_mask.tolist() == [True]
 
 
 def test_data_module_applies_train_and_joint_transforms_only() -> None:
@@ -183,8 +265,13 @@ def test_run_pipeline_uses_final_model_embeddings_for_final_visualization(
     final_target_embeddings = np.full((4, 2), 3.0, dtype=np.float32)
     saved_visualizations: dict[str, np.ndarray] = {}
 
-    def fake_create_model(num_classes: int) -> nn.Module:
+    def fake_create_model(
+        *,
+        num_classes: int,
+        sample_shape: tuple[int, ...],
+    ) -> nn.Module:
         assert num_classes == 2
+        assert sample_shape == (1, 2, 2)
         return initial_model
 
     def fake_train_model(**kwargs) -> nn.Module:
@@ -222,6 +309,9 @@ def test_run_pipeline_uses_final_model_embeddings_for_final_visualization(
         )
 
     def fake_run_iterative_bootstrap(**kwargs):
+        assert kwargs["knn_k"] == 3
+        assert kwargs["knn_min_vote_ratio"] == 0.2
+        assert kwargs["use_knn_agreement"] is False
         return SimpleNamespace(
             final_model=final_model,
             final_labels=np.array([1, 1, 0, 1], dtype=np.int64),
@@ -236,7 +326,7 @@ def test_run_pipeline_uses_final_model_embeddings_for_final_visualization(
         labels: np.ndarray,
         output_path: Path,
         title: str = "Target Embeddings (UMAP)",
-        legend_title: str = "Digit",
+        legend_title: str = "Class",
         max_points: int = 5000,
     ) -> None:
         del labels, title, legend_title, max_points
@@ -267,6 +357,9 @@ def test_run_pipeline_uses_final_model_embeddings_for_final_visualization(
         early_stop_patience=1,
         iterative_bootstrap=True,
         bootstrap_iterations=1,
+        knn_k=3,
+        knn_min_vote_ratio=0.2,
+        use_knn_agreement=False,
         bootstrap_epochs=1,
         bootstrap_patience=1,
     )

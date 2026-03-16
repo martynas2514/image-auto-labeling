@@ -1,1 +1,1 @@
-"""MNIST bootstrapping pipeline package."""
+"""Generic image bootstrapping pipeline package."""

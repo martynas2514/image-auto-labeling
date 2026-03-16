@@ -183,7 +183,7 @@ def _(mo):
 
 @app.cell
 def _(create_model, mo):
-    seed_model = create_model()
+    seed_model = create_model(num_classes=10, sample_shape=(1, 28, 28))
     parameter_count = int(sum(parameter.numel() for parameter in seed_model.parameters()))
 
     mo.vstack(

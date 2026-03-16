@@ -40,6 +40,7 @@ def correct_pseudo_labels(
     high_confidence_threshold: float = DEFAULT_HIGH_CONFIDENCE_THRESHOLD,
     knn_k: int = DEFAULT_KNN_K,
     min_vote_ratio: float = DEFAULT_MIN_VOTE_RATIO,
+    use_knn_agreement: bool = True,
 ) -> CorrectionResult:
     """Correct pseudo-labels with confident classifier disagreements.
 
@@ -47,8 +48,10 @@ def correct_pseudo_labels(
 
     1. The classifier prediction differs from the current pseudo-label.
     2. The classifier confidence is at least ``high_confidence_threshold``.
-    3. A kNN classifier trained on seed embeddings predicts the same label.
-    4. The kNN vote ratio is at least ``min_vote_ratio``.
+    3. When ``use_knn_agreement`` is enabled, a kNN classifier trained on seed
+       embeddings predicts the same label.
+    4. When ``use_knn_agreement`` is enabled, the kNN vote ratio is at least
+       ``min_vote_ratio``.
 
     Args:
         target_embeddings: Embeddings for target samples to correct.
@@ -60,6 +63,8 @@ def correct_pseudo_labels(
             considering a relabel.
         knn_k: Number of seed neighbors used by the kNN classifier.
         min_vote_ratio: Minimum kNN class probability required to trust its vote.
+        use_knn_agreement: Whether to require seed-kNN confirmation before
+            applying a classifier-proposed relabel.
 
     Returns:
         Corrected labels, a per-sample change mask, and a classifier/kNN
@@ -97,18 +102,26 @@ def correct_pseudo_labels(
         high_confidence_threshold=high_confidence_threshold,
     )
 
-    # Query the seed-trained kNN classifier for labels and vote ratios on the same candidate samples.
-    knn_labels, knn_vote_ratios = _knn_labels_and_vote_ratios(
-        seed_embeddings=normalized.seed_embeddings,
-        seed_labels=normalized.seed_labels,
-        target_embeddings=normalized.target_embeddings,
-        knn_k=knn_k,
-    )
+    if use_knn_agreement:
+        # Query the seed-trained kNN classifier for labels and vote ratios on the
+        # same candidate samples.
+        knn_labels, knn_vote_ratios = _knn_labels_and_vote_ratios(
+            seed_embeddings=normalized.seed_embeddings,
+            seed_labels=normalized.seed_labels,
+            target_embeddings=normalized.target_embeddings,
+            knn_k=knn_k,
+        )
 
-    # Only trust classifier corrections when the kNN prediction agrees and is sufficiently confident.
-    classifier_knn_agreement_mask = (knn_labels == classifier_labels) & (
-        knn_vote_ratios >= min_vote_ratio
-    )
+        # Only trust classifier corrections when the kNN prediction agrees and is
+        # sufficiently confident.
+        classifier_knn_agreement_mask = (knn_labels == classifier_labels) & (
+            knn_vote_ratios >= min_vote_ratio
+        )
+    else:
+        classifier_knn_agreement_mask = np.ones_like(
+            normalized.pseudo_labels,
+            dtype=bool,
+        )
 
     # Only relabel samples that pass every safeguard at once: disagreement,
     # classifier confidence, and classifier/kNN agreement.
